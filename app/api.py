@@ -12,7 +12,8 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__, db
-from .config import settings
+from .config import Settings, settings as default_settings
+from .guard import GuardMiddleware
 from .etl import run_etl, EtlResult
 from .schemas import (
     DailyResponse,
@@ -55,19 +56,24 @@ def _parse_date(value: str | None, name: str) -> date | None:
         raise ApiError("INVALID_DATE", f"{name} 必须是 YYYY-MM-DD，收到 {value!r}")
 
 
-def _range(start: str | None, end: str | None) -> tuple[str, str]:
+def _range(start: str | None, end: str | None, max_range_days: int) -> tuple[str, str]:
     s = _parse_date(start, "start")
     e = _parse_date(end, "end")
     if s and e and s > e:
         raise ApiError("INVALID_RANGE", "start 不能晚于 end", {"start": str(s), "end": str(e)})
-    if s and e and (e - s).days + 1 > settings.max_range_days:
-        raise ApiError("INVALID_RANGE", f"查询区间最多 {settings.max_range_days} 天")
+    if s and e and (e - s).days + 1 > max_range_days:
+        raise ApiError("INVALID_RANGE", f"查询区间最多 {max_range_days} 天")
     s = s or date(1970, 1, 1)
     e = e or date(2999, 12, 31)
     return s.isoformat(), e.isoformat()
 
 
-def create_app(db_path: str | None = None, start_etl: bool | None = None) -> FastAPI:
+def create_app(
+    db_path: str | None = None,
+    start_etl: bool | None = None,
+    settings: Settings | None = None,
+) -> FastAPI:
+    settings = settings or default_settings
     path = db_path or str(settings.resolve(settings.db_path))
 
     @asynccontextmanager
@@ -84,6 +90,7 @@ def create_app(db_path: str | None = None, start_etl: bool | None = None) -> Fas
     app = FastAPI(title="Load Metrics Service", version=__version__, lifespan=lifespan)
     app.state.db_path = path
     app.state.scheduler = None
+    app.add_middleware(GuardMiddleware, api_keys=settings.api_keys, rate_limit_per_min=settings.rate_limit_per_min)
 
     @app.exception_handler(ApiError)
     async def _api_error(_: Request, exc: ApiError):
@@ -117,7 +124,7 @@ def create_app(db_path: str | None = None, start_etl: bool | None = None) -> Fas
 
     @app.get("/metrics/summary", response_model=Summary, responses={400: {"model": ErrorResponse}})
     def summary(start: str | None = None, end: str | None = None) -> Summary:
-        s, e = _range(start, end)
+        s, e = _range(start, end, settings.max_range_days)
         with db.session(path) as conn:
             row = conn.execute(
                 """SELECT COUNT(*) n_hours, COUNT(DISTINCT substr(ts_local,1,10)) n_days,
@@ -151,7 +158,7 @@ def create_app(db_path: str | None = None, start_etl: bool | None = None) -> Fas
         end: str | None = None,
         limit: int = Query(400, ge=1, le=5000),
     ) -> DailyResponse:
-        s, e = _range(start, end)
+        s, e = _range(start, end, settings.max_range_days)
         with db.session(path) as conn:
             rows = conn.execute(
                 """SELECT day, avg_mw, peak_mw, min_mw, energy_mwh, n_hours,
@@ -186,7 +193,7 @@ def create_app(db_path: str | None = None, start_etl: bool | None = None) -> Fas
         top: int = Query(10, ge=1, le=200),
         order: str = Query("desc", pattern="^(desc|asc)$"),
     ) -> PeaksResponse:
-        s, e = _range(start, end)
+        s, e = _range(start, end, settings.max_range_days)
         direction = "DESC" if order == "desc" else "ASC"
         with db.session(path) as conn:
             rows = conn.execute(
@@ -204,7 +211,7 @@ def create_app(db_path: str | None = None, start_etl: bool | None = None) -> Fas
 
     @app.get("/metrics/hourly_profile", response_model=HourProfileResponse)
     def hourly_profile(start: str | None = None, end: str | None = None) -> HourProfileResponse:
-        s, e = _range(start, end)
+        s, e = _range(start, end, settings.max_range_days)
         with db.session(path) as conn:
             rows = conn.execute(
                 """SELECT CAST(substr(ts_local, 12, 2) AS INTEGER) h, AVG(load_mw) avg_mw, COUNT(*) n

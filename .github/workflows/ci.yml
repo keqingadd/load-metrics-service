@@ -44,9 +44,10 @@ jobs:
           pip install -r requirements.txt
       - name: Bootstrap ETL
         run: python -m app.etl
-      - name: Start service
+      - name: Start service (auth on, rate limit off)
         run: |
-          ETL_ENABLED=0 nohup python -m uvicorn app.api:create_app --factory --host 127.0.0.1 --port 8100 > server.log 2>&1 &
+          ETL_ENABLED=0 API_KEYS=ci-key RATE_LIMIT_PER_MIN=0 \
+            nohup python -m uvicorn app.api:create_app --factory --host 127.0.0.1 --port 8100 > server.log 2>&1 &
           for i in $(seq 1 40); do
             if curl -sf http://127.0.0.1:8100/health > /dev/null; then break; fi
             sleep 1
@@ -54,22 +55,78 @@ jobs:
       - name: Smoke assertions
         run: |
           set -euo pipefail
-          curl -sf http://127.0.0.1:8100/health | tee health.json
           python - <<'PY'
-          import json, urllib.request
-          def get(p):
-              with urllib.request.urlopen("http://127.0.0.1:8100" + p) as r:
-                  return json.load(r)
-          h = get("/health")
-          assert h["status"] == "ok" and h["readings"] == 50400, h
-          s = get("/metrics/summary?start=2020-01-01&end=2020-09-30")
-          assert s["n_hours"] == 6575 and abs(s["avg_mw"] - 53372.21) < 1, s
-          p = get("/metrics/peaks?top=1&start=2020-01-01&end=2020-09-30")
-          assert p["rows"][0]["load_mw"] == 75551, p
-          d = get("/metrics/daily?limit=2")
-          assert d["count"] == 2, d
+          import json, urllib.error, urllib.request
+          BASE = "http://127.0.0.1:8100"
+
+          def get(path, key="ci-key"):
+              req = urllib.request.Request(BASE + path, headers={"X-API-Key": key} if key else {})
+              try:
+                  with urllib.request.urlopen(req) as r:
+                      return r.status, json.load(r)
+              except urllib.error.HTTPError as e:
+                  return e.code, json.load(e)
+
+          # 鉴权：没带 key / 带错 key 都是 401，且 /health 豁免
+          assert get("/metrics/summary", None)[0] == 401
+          assert get("/metrics/summary", "wrong")[1]["error"]["code"] == "INVALID_API_KEY"
+          assert get("/health", None)[0] == 200
+
+          status, h = get("/health")
+          assert status == 200 and h["status"] == "ok" and h["readings"] == 50400, h
+
+          status, s = get("/metrics/summary?start=2020-01-01&end=2020-09-30")
+          assert status == 200 and s["n_hours"] == 6575 and abs(s["avg_mw"] - 53372.21) < 1, s
+
+          status, p = get("/metrics/peaks?top=1&start=2020-01-01&end=2020-09-30")
+          assert status == 200 and p["rows"][0]["load_mw"] == 75551, p
+
+          status, d = get("/metrics/daily?limit=2")
+          assert status == 200 and d["count"] == 2, d
           print("SMOKE_OK")
           PY
       - name: Server log
         if: always()
         run: tail -n 50 server.log
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t load-metrics-service:ci .
+      - name: Run container
+        run: |
+          docker run -d --name load-metrics -p 8100:8100 \
+            -e API_KEYS=ci-key -e RATE_LIMIT_PER_MIN=3 load-metrics-service:ci
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8100/health > /dev/null; then break; fi
+            sleep 2
+          done
+          docker ps --filter name=load-metrics
+      - name: Container smoke (auth + rate limit + data)
+        run: |
+          set -euo pipefail
+          echo "--- 无 key 应为 401 ---"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8100/metrics/summary)" = "401"
+          echo "--- 带 key 应为 200，且数据在 ---"
+          curl -sf -H "X-API-Key: ci-key" \
+            "http://127.0.0.1:8100/metrics/summary?start=2020-01-01&end=2020-09-30" | tee summary.json
+          python - <<'PY'
+          import json
+          s = json.load(open("summary.json"))
+          assert s["n_hours"] == 6575 and abs(s["avg_mw"] - 53372.21) < 1, s
+          print("container data ok")
+          PY
+          echo "--- 限流 3 次/分钟：第 4 次 429，且带 Retry-After ---"
+          for i in 1 2 3 4; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-API-Key: ci-key" http://127.0.0.1:8100/metrics/daily)
+            echo "request $i -> $code"
+            if [ "$i" = "4" ]; then test "$code" = "429"; fi
+          done
+          curl -s -D - -o /dev/null -H "X-API-Key: ci-key" http://127.0.0.1:8100/metrics/daily | grep -i '^retry-after' || true
+      - name: Image size + logs
+        if: always()
+        run: |
+          docker images load-metrics-service:ci --format 'IMAGE {{.Repository}}:{{.Tag}} SIZE {{.Size}}'
+          docker logs load-metrics 2>&1 | tail -n 30

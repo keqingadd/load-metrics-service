@@ -1,0 +1,19 @@
+services:
+  api:
+    build: .
+    image: load-metrics-service:local
+    container_name: load-metrics
+    ports:
+      - "8100:8100"
+    environment:
+      # 不设就是本机态；设了以后所有业务接口都要带 X-API-Key
+      API_KEYS: ${API_KEYS:-dev-key}
+      RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-600}
+      ETL_INTERVAL_SECONDS: ${ETL_INTERVAL_SECONDS:-300}
+      LOG_LEVEL: INFO
+    volumes:
+      - metrics-db:/app/db
+    restart: unless-stopped
+
+volumes:
+  metrics-db:
