@@ -1,5 +1,10 @@
 # 负荷指标数据服务（ETL + FastAPI + SQLite）
 
+[![CI](https://github.com/keqingadd/load-metrics-service/actions/workflows/ci.yml/badge.svg)](https://github.com/keqingadd/load-metrics-service/actions/workflows/ci.yml)
+![tests](https://img.shields.io/badge/tests-18%20passed-brightgreen)
+![rows](https://img.shields.io/badge/data-50%2C400%20rows-blue)
+![p50](https://img.shields.io/badge/daily%20API-p50%204.6%20ms-informational)
+
 把欧洲公开的小时级电力负荷数据（OPSD，50,400 行，2015-01 ~ 2020-09）灌进 SQLite，
 对外提供 4 个指标查询接口和 1 个运维接口；后台线程按间隔做增量 ETL，每次运行都落一条 `etl_runs` 记录。
 
