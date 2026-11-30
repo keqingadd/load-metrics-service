@@ -64,7 +64,7 @@ jobs:
           assert h["status"] == "ok" and h["readings"] == 50400, h
           s = get("/metrics/summary?start=2020-01-01&end=2020-09-30")
           assert s["n_hours"] == 6575 and abs(s["avg_mw"] - 53372.21) < 1, s
-          p = get("/metrics/peaks?top=1")
+          p = get("/metrics/peaks?top=1&start=2020-01-01&end=2020-09-30")
           assert p["rows"][0]["load_mw"] == 75551, p
           d = get("/metrics/daily?limit=2")
           assert d["count"] == 2, d
