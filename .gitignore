@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+data/load.db
+data/load.db-*
+reports/
+*.html
